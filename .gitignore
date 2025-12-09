@@ -1,0 +1,11 @@
+# Environment & secrets
+.env
+
+keys/*
+
+
+# Airflow
+logs/
+
+# Raw data (ignore besar, kecualikan contoh yang dipakai)
+raw_data/*
