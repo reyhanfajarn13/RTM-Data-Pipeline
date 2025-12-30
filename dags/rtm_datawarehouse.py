@@ -1,8 +1,11 @@
 from airflow.sdk import dag, task, task_group
 from datetime import datetime, timedelta
 from airflow.providers.postgres.hooks.postgres import PostgresHook
-from airflow.providers.google.cloud.transfers.postgres_to_gcs import PostgresToGCSOperator
+from airflow.providers.google.cloud.hooks.bigquery import BigQueryHook
+from google.cloud import bigquery
 import pandas as pd
+import logging
+import json
 import os
 
 @dag(
@@ -24,65 +27,100 @@ import os
 def rtm_datawarehouse_dag():
     @task
     def start_pipeline():
-        """
-        Start the pipeline.
-        """
+
+        logging.info("""Start the pipeline.""")
         return "Pipeline started"
     
     @task_group(group_id="extract_data")
-    def read_and_extract_data_from_psql():
+    def extract_load_data_from_psql():
         @task
         def read_list_tables_in_postgres():
             try:
                 hook = PostgresHook(postgres_conn_id="postgres_local")
                 conn = hook.get_conn()
+                logging.info("Connection to Postgres established successfully.")
                 cursor = conn.cursor()
                 cursor.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
                 tables = cursor.fetchall()
+                tables = json.dumps([items[0] for items in tables])
+                logging.info(f"Tables retrieved: {tables}")
                 cursor.close()
                 conn.close()
                 return tables
             except Exception as e:
+                logging.error(f"Error in read_list_tables_in_postgres: {e}")
                 raise e
 
         @task
-        def extract_from_postgres_to_GCS(tables: list):
+        def load_data_from_psql_to_BigQuery(tables):
             try:
-                hook = PostgresHook(postgres_conn_id="postgres_local")
-                conn = hook.get_conn()
-                processed = []
-                # tables is a list of tuples: [(table_name,), ...]
-                for t in tables:
-                    table_name = t[0]
-                    _ = pd.read_sql(f"SELECT * FROM {table_name}", conn)
-                    processed.append(table_name)
-                conn.close()
-                return processed
+                pg_hook = PostgresHook(postgres_conn_id="postgres_local")
+                pg_conn = pg_hook.get_conn()
+                bq_hook = BigQueryHook(
+                    gcp_conn_id="gcp_connection",
+                    use_legacy_sql=False
+                )
+                client = bq_hook.get_client(project_id="data-engineering-project123")
+
+                # Parse tables if it's a JSON string
+                if isinstance(tables, str):
+                    tables = json.loads(tables)
+                
+                for table in tables:
+                    logging.info(f"Processing table: {table}")
+                    df = pd.read_sql(f"SELECT * FROM {table}", pg_conn)
+                    
+                    # Define destination table in BigQuery
+                    # Adjust project_id and dataset_id as needed
+                    dataset_id = "rtm_dwh_staging"
+                    table_id = f"{dataset_id}.{f'stg_{table}'}"
+                    
+                    logging.info(f"Loading dataframe to {table_id}")
+                    job = client.load_table_from_dataframe(
+                        dataframe=df,
+                        destination=table_id,
+                        job_config=bigquery.LoadJobConfig(
+                            write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+                        )
+                    )
+                    logging.info(f"Job ID: {job.job_id}")
+                    job.result(timeout=600)  # Wait for job to complete
+                
+                pg_conn.close()
+                if job.state == 'DONE':
+                    logging.info(f"Table {table_id} loaded successfully.")
+                else:
+                    logging.error(f"Table {table_id} loading failed with state: {job.state}")
+                return logging.info("All tables processed successfully.")
             except Exception as e:
+                logging.error(f"Error in load_data_from_psql_to_BigQuery: {e}")
                 raise e
 
         tables = read_list_tables_in_postgres()
-        extract_from_postgres_to_GCS(tables)
+        load_data_from_psql_to_BigQuery(tables)
     
-    @task_group(group_id="load_data")
-    def load_data_from_GCS_to_BQ():
-        @task
-        def load_data_from_GCS_to_Bronze():
-            try:
-                hook = PostgresHook(postgres_conn_id="postgres_local")
-                conn = hook.get_conn()
-                processed = []
-                # tables is a list of tuples: [(table_name,), ...]
-                conn.close()
-                return processed
-            except Exception as e:
-                raise e
-        
-        load_data_from_GCS_to_Bronze()
-
+    
     start = start_pipeline()
-    extract_data = read_and_extract_data_from_psql()
-    load_data = load_data_from_GCS_to_BQ()
+    extract_load_data = extract_load_data_from_psql()
     
-    start >> extract_data >> load_data
+    start >> extract_load_data 
+
+    @task_group(group_id = 'transform_data')
+    def transform_data_with_dbt():
+        @task
+        def run_dbt_models():
+            try:
+                dbt_cmd = "dbt run --profiles-dir . --project-dir /usr/local/airflow/dags/rtm_datawarehouse/dbt/rtm_dwh"
+                logging.info(f"Running dbt command: {dbt_cmd}")
+                os.system(dbt_cmd)
+                logging.info("✅ dbt models ran successfully")
+                return "dbt models ran successfully"
+            except Exception as e:
+                logging.error(f"Error in run_dbt_models: {e}")
+                raise e
+
+        run_dbt_models()
+
 rtm_datawarehouse_dag()
+
+
