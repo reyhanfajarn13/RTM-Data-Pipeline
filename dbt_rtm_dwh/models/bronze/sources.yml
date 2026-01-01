@@ -1,0 +1,17 @@
+version: 2
+
+sources:
+  - name: raw_data
+    description: "Raw data dari PostgreSQL"
+    database: data-engineering-project123
+    schema: rtm_dwh_staging  # Dataset raw dari Airflow load
+    
+    tables:
+      - name: stg_distributor_orders
+        description: "Raw Order dari distributor"
+
+      - name: raw_order
+        description: "Raw Return dari distributor"
+
+      - name: stg_order
+        description: "Order dari distributor yang sudah dibersihkan"
