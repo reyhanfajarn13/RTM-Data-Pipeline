@@ -103,24 +103,88 @@ def rtm_datawarehouse_dag():
     start = start_pipeline()
     extract_load_data = extract_load_data_from_psql()
     
-    start >> extract_load_data 
+    
 
     @task_group(group_id = 'transform_data')
     def transform_data_with_dbt():
-        @task
-        def run_dbt_models():
-            try:
-                dbt_cmd = "dbt run --profiles-dir . --project-dir /usr/local/airflow/dags/rtm_datawarehouse/dbt/rtm_dwh"
-                logging.info(f"Running dbt command: {dbt_cmd}")
-                os.system(dbt_cmd)
-                logging.info("✅ dbt models ran successfully")
-                return "dbt models ran successfully"
-            except Exception as e:
-                logging.error(f"Error in run_dbt_models: {e}")
-                raise e
+        from airflow.operators.bash import BashOperator
+        
+        DBT_PROJECT_DIR = "/opt/airflow/dbt_rtm_dwh"
 
-        run_dbt_models()
+        @task()
+        def log_dbt_start():
+            """Log start of dbt transformations"""
+            logging.info("=" * 60)
+            logging.info("🔄 STARTING DBT TRANSFORMATIONS")
+            logging.info(f"📁 dbt Project: {DBT_PROJECT_DIR}")
+            logging.info("=" * 60)
+            return {'status': 'started'}
+        
+        # dbt bronze models
+        run_dbt_bronze = BashOperator(
+            task_id="run_dbt_bronze",
+            bash_command=f'''
+            echo "============================================================"
+            echo "🏃 Running dbt bronze models..."
+            echo "============================================================"
+            cd {DBT_PROJECT_DIR} && dbt run --select bronze
+            echo ""
+            echo "✅ Bronze models completed successfully"
+            echo "============================================================"
+            ''',
+        )
 
+        run_dbt_silver = BashOperator(
+            task_id="run_dbt_silver",
+            bash_command=f'''
+            echo "============================================================"
+            echo "🏃 Running dbt silver models..."
+            echo "============================================================"
+            cd {DBT_PROJECT_DIR} && dbt run --select silver
+            echo ""
+            echo "✅ Silver models completed successfully"
+            echo "============================================================"
+            ''',
+        )
+
+        run_dbt_gold = BashOperator(
+            task_id="run_dbt_gold",
+            bash_command=f'''
+            echo "============================================================"
+            echo "🏃 Running dbt gold models..."
+            echo "============================================================"
+            cd {DBT_PROJECT_DIR} && dbt run --select gold --target prod
+            echo ""
+            echo "✅ Gold models completed successfully"
+            echo "============================================================"
+            ''',
+        )
+
+        # dbt docs
+        dbt_docs = BashOperator(
+            task_id="dbt_docs_generate",
+            bash_command=f'''
+            echo "📚 Generating dbt documentation..."
+            cd {DBT_PROJECT_DIR} && dbt docs generate
+            echo "✅ Documentation generated"
+            ''',
+            trigger_rule='all_success',
+        )
+        
+        start_dbt_transformations = log_dbt_start()
+        
+        start_dbt_transformations >> run_dbt_bronze >> run_dbt_silver >> run_dbt_gold >> dbt_docs
+
+    @task()
+    def complete_pipeline():
+        """Final pipeline completion log"""
+        logging.info("=" * 60)
+        logging.info("🎉 PIPELINE COMPLETED SUCCESSFULLY")
+        logging.info(f"⏰ Completed at: {datetime.now()}")
+        logging.info("=" * 60)
+
+    transform = transform_data_with_dbt()
+    complete_data_pipeline = complete_pipeline()
+    start >> extract_load_data >> transform >> complete_data_pipeline
 rtm_datawarehouse_dag()
-
 
