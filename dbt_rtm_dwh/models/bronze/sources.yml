@@ -15,3 +15,6 @@ sources:
 
       - name: stg_order
         description: "Order dari distributor yang sudah dibersihkan"
+      
+      - name: stg_mt_sales
+        description: "Raw MT Sales dari distributor"

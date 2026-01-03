@@ -2,8 +2,10 @@ from datetime import datetime, timedelta
 from airflow.sdk import dag,task, task_group
 from airflow.utils.email import send_email_smtp
 from airflow.providers.postgres.hooks.postgres import PostgresHook
+from airflow.operators.bash import BashOperator
 import pandas as pd
 import psycopg2 as psql
+import logging
 #from extract_to_postgres import process_csv_data_to_postgres
 
 
@@ -63,9 +65,19 @@ def rtm_data_pipeline():
             except Exception as e:
                 print(f"❌ Error extracting route sales target: {e}")
                 raise e
-            
+
+        @task()
+        def extract_mt_sales_data():
+            try:
+                df3 = pd.read_csv("/opt/airflow/raw_data/coca_cola_mt_sales.csv", delimiter=";")
+                logging.info(df3.head(10))
+                return df3
+            except Exception as e:
+                logging.error(f"❌ Error extracting mt sales data: {e}")
+                raise e
+
         @task()    
-        def transform_data_columns(df: pd.DataFrame,df2: pd.DataFrame):
+        def create_table_gt_distributor_orders_data(df: pd.DataFrame,df2: pd.DataFrame):
             try:
                 df.columns = [col.lower().replace(" ","_") for col in df.columns]
                 df2.columns = [col.lower().replace(" ","_") for col in df2.columns]
@@ -96,9 +108,41 @@ def rtm_data_pipeline():
             except Exception as e:
                 print(f"❌ Error transforming data: {e}")
                 raise e
+        @task()
+        def create_table_mt_sales_data(df3: pd.DataFrame):
+            try:
+                df3.columns = (df3.columns
+                               .str.strip()
+                               .str.replace(r'\s+', '_', regex=True)
+                               )
+
+                create_table_query = f"""
+                    CREATE TABLE if not exists mt_sales (
+                    retailer VARCHAR(100),
+                    retailer_id VARCHAR(100),
+                    invoice_date VARCHAR(100),
+                    region VARCHAR(100),
+                    state VARCHAR(100),
+                    city VARCHAR(100),
+                    beverage_brand VARCHAR(100),
+                    days_to_deliver VARCHAR(100),
+                    delivery_company VARCHAR(100),
+                    price_per_unit VARCHAR(100),
+                    units_sold VARCHAR(100),
+                    total_sales VARCHAR(100),
+                    operating_profit VARCHAR(100),
+                    operating_margin VARCHAR(100)
+                );
+                """
+                hook = PostgresHook(postgres_conn_id="postgres_local")
+                hook.run(create_table_query)
+                return df3
+            except Exception as e:
+                logging.error(f"❌ Error transforming mt sales data: {e}")
+                raise e
             
         @task()
-        def load_data_to_postgres(df: pd.DataFrame):
+        def load_data_GT_to_postgres(df: pd.DataFrame):
             try:
                 hook = PostgresHook(postgres_conn_id="postgres_local")
                 hook.insert_rows(
@@ -111,10 +155,25 @@ def rtm_data_pipeline():
             except Exception as e:
                 print(f"❌ Error loading data to PostgreSQL: {e}")
                 raise e
+        @task()
+        def load_data_MT_to_postgres(df: pd.DataFrame):
+            try:
+                hook = PostgresHook(postgres_conn_id="postgres_local")
+                hook.insert_rows(
+                    table="mt_sales",
+                    rows=df.values.tolist(),
+                    target_fields=df.columns.tolist(),
+                    append=True,
+                    #replace=True,
+                )
+            except Exception as e:
+                print(f"❌ Error loading data to PostgreSQL: {e}")
+                raise e
         
-        data = [extract_distributor_orders_data(),extract_route_sales_target()]
-        data = transform_data_columns(data[0],data[1])
-        load_data_to_postgres(data)
+        extract_data = [extract_distributor_orders_data(),extract_route_sales_target(), extract_mt_sales_data()]
+        transform_data = [create_table_gt_distributor_orders_data(extract_data[0],extract_data[1]), create_table_mt_sales_data(extract_data[2])]
+        load_data = [load_data_GT_to_postgres(transform_data[0]), load_data_MT_to_postgres(transform_data[1])]
+
     
     @task()
     def end_sent_email_success_send_data_to_postgres():
